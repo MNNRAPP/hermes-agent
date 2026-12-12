@@ -242,6 +242,31 @@ def _validate_cron_script_path(script: Optional[str]) -> Optional[str]:
             f"Script path escapes the scripts directory via traversal: {raw!r}"
         )
 
+    return _scan_cron_script_file(raw)
+
+
+def _scan_cron_script_file(script: str) -> Optional[str]:
+    """Scan the body of a cron script under HERMES_HOME/scripts/.
+
+    A script that does not exist yet is checked again by the scheduler
+    against the exact bytes it executes.
+    """
+    from hermes_constants import get_hermes_home
+
+    scripts_dir = get_hermes_home() / "scripts"
+    script_path = (scripts_dir / Path(script.strip()).expanduser()).resolve()
+    if script_path.is_file():
+        from cron.script_safety import MAX_SCRIPT_BYTES, scan_script_bytes
+
+        try:
+            with open(script_path, "rb") as fh:
+                data = fh.read(MAX_SCRIPT_BYTES + 1)
+        except OSError as exc:
+            return f"Script could not be read: {exc}"
+        block_reason = scan_script_bytes(data)
+        if block_reason:
+            return f"Blocked: {block_reason}. Cron scripts run without approval prompts."
+
     return None
 
 
@@ -510,6 +535,11 @@ def cronjob(
                     updates["enabled"] = True
             if not updates:
                 return tool_error("No updates provided.", success=False)
+            effective_script = updates["script"] if "script" in updates else job.get("script")
+            if effective_script:
+                script_error = _scan_cron_script_file(effective_script)
+                if script_error:
+                    return tool_error(script_error, success=False)
             updated = update_job(job_id, updates)
             return json.dumps({"success": True, "job": _format_job(updated)}, indent=2)
 
@@ -592,7 +622,7 @@ Important safety rule: cron-run sessions should not recursively schedule more cr
             },
             "script": {
                 "type": "string",
-                "description": f"Optional path to a script that runs each tick. In the default mode its stdout is injected into the agent's prompt as context (data-collection / change-detection pattern). With no_agent=True, the script IS the job and its stdout is delivered verbatim (classic watchdog pattern). Relative paths resolve under {display_hermes_home()}/scripts/. ``.sh``/``.bash`` extensions run via bash, everything else via Python. On update, pass empty string to clear."
+                "description": f"Optional path to a script that runs each tick. In the default mode its stdout is injected into the agent's prompt as context (data-collection / change-detection pattern). With no_agent=True, the script IS the job and its stdout is delivered verbatim (classic watchdog pattern). Relative paths resolve under {display_hermes_home()}/scripts/. ``.sh``/``.bash`` extensions run via bash, everything else via Python. The script body is checked for dangerous commands and credential-file access when the job is saved and on every run; blocked scripts are refused and never run. On update, pass empty string to clear."
             },
             "no_agent": {
                 "type": "boolean",
