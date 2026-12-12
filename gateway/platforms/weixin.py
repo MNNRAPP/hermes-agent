@@ -1873,7 +1873,7 @@ class WeixinAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=str(exc))
 
     async def _download_remote_media(self, url: str) -> str:
-        from tools.url_safety import is_safe_url
+        from tools.url_safety import aiohttp_get_safe, is_safe_url
 
         if not is_safe_url(url):
             raise ValueError(f"Blocked unsafe URL (SSRF protection): {url}")
@@ -1882,7 +1882,7 @@ class WeixinAdapter(BasePlatformAdapter):
         # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
         # "Timeout context manager should be used inside a task" errors.
         async def _do_fetch():
-            async with self._send_session.get(url) as response:
+            async with aiohttp_get_safe(self._send_session, url) as response:
                 response.raise_for_status()
                 return await response.read()
         data = await asyncio.wait_for(_do_fetch(), timeout=30)

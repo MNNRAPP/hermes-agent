@@ -405,7 +405,7 @@ class MattermostAdapter(BasePlatformAdapter):
         kind: str = "file",
     ) -> SendResult:
         """Download a URL and upload it as a file attachment."""
-        from tools.url_safety import is_safe_url
+        from tools.url_safety import UnsafeRedirectError, aiohttp_get_safe, is_safe_url
         if not is_safe_url(url):
             logger.warning("Mattermost: blocked unsafe URL (SSRF protection)")
             return await self.send(chat_id, f"{caption or ''}\n{url}".strip(), reply_to)
@@ -418,7 +418,7 @@ class MattermostAdapter(BasePlatformAdapter):
 
         for attempt in range(3):
             try:
-                async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                async with aiohttp_get_safe(self._session, url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                     if resp.status >= 500 or resp.status == 429:
                         if attempt < 2:
                             logger.debug("Mattermost download retry %d/2 for %s (status %d)",
@@ -430,6 +430,9 @@ class MattermostAdapter(BasePlatformAdapter):
                     file_data = await resp.read()
                     ct = resp.content_type or "application/octet-stream"
                     break
+            except UnsafeRedirectError as exc:
+                logger.warning("Mattermost: %s", exc)
+                return SendResult(success=False, error=str(exc))
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt < 2:
                     await asyncio.sleep(1.5 * (attempt + 1))
@@ -542,13 +545,13 @@ class MattermostAdapter(BasePlatformAdapter):
                         ct = mimetypes.guess_type(fname)[0] or "image/png"
                         file_data = p.read_bytes()
                     else:
-                        from tools.url_safety import is_safe_url
+                        from tools.url_safety import aiohttp_get_safe, is_safe_url
                         if not is_safe_url(image_url):
                             logger.warning("Mattermost: blocked unsafe image URL in batch")
                             continue
                         try:
-                            async with self._session.get(
-                                image_url, timeout=aiohttp.ClientTimeout(total=30)
+                            async with aiohttp_get_safe(
+                                self._session, image_url, timeout=aiohttp.ClientTimeout(total=30)
                             ) as resp:
                                 if resp.status >= 400:
                                     logger.warning(

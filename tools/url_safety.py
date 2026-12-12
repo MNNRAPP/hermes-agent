@@ -27,7 +27,8 @@ import ipaddress
 import logging
 import os
 import socket
-from urllib.parse import urlparse
+from contextlib import asynccontextmanager
+from urllib.parse import urljoin, urlparse
 
 from utils import is_truthy_value
 
@@ -325,3 +326,79 @@ def is_safe_url(url: str) -> bool:
         # become SSRF bypass vectors
         logger.warning("Blocked request — URL safety check error for %s: %s", url, exc)
         return False
+
+
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class UnsafeRedirectError(ValueError):
+    """A redirect pointed at an address that fails is_safe_url."""
+_MAX_SAFE_REDIRECTS = 10
+
+
+def _unsafe_redirect_target(response) -> str | None:
+    """Return the redirect target of an httpx response if it fails is_safe_url.
+
+    httpx only populates ``response.next_request`` when redirects are *not*
+    followed, so response hooks on a ``follow_redirects=True`` client must
+    resolve the ``Location`` header themselves.
+    """
+    if response.status_code not in _REDIRECT_STATUSES:
+        return None
+    location = response.headers.get("location")
+    if not location:
+        return None
+    target = urljoin(str(response.url), location)
+    if is_safe_url(target):
+        return None
+    return target
+
+
+def check_redirect(response) -> None:
+    """httpx ``Client`` response hook that refuses unsafe redirect targets."""
+    target = _unsafe_redirect_target(response)
+    if target is not None:
+        raise UnsafeRedirectError(
+            f"Blocked redirect to private/internal address: {_url_for_log(target)}"
+        )
+
+
+async def async_check_redirect(response) -> None:
+    """httpx ``AsyncClient`` response hook that refuses unsafe redirect targets."""
+    check_redirect(response)
+
+
+@asynccontextmanager
+async def aiohttp_get_safe(session, url: str, **kwargs):
+    """``session.get`` that validates every redirect hop before requesting it.
+
+    Use as ``async with aiohttp_get_safe(session, url, ...) as resp``.
+    Redirects are followed manually so each ``Location`` is checked with
+    is_safe_url before any connection to it is made.
+    """
+    kwargs.pop("allow_redirects", None)
+    current = url
+    for _ in range(_MAX_SAFE_REDIRECTS + 1):
+        resp = await session.get(current, allow_redirects=False, **kwargs)
+        location = resp.headers.get("Location") if resp.status in _REDIRECT_STATUSES else None
+        if not location:
+            try:
+                yield resp
+            finally:
+                resp.release()
+            return
+        resp.release()
+        current = urljoin(str(resp.url), location)
+        if not is_safe_url(current):
+            raise UnsafeRedirectError(
+                f"Blocked redirect to private/internal address: {_url_for_log(current)}"
+            )
+    raise ValueError(f"Too many redirects: {_url_for_log(url)}")
+
+
+def _url_for_log(url: str) -> str:
+    try:
+        parsed = urlparse(url)
+        return f"{parsed.scheme}://{parsed.hostname or ''}"
+    except Exception:
+        return "<unparseable>"
