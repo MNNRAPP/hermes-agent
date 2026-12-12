@@ -33,6 +33,15 @@ from tools.send_message_tool import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _bypass_media_guard(monkeypatch):
+    """These tests cover adapter plumbing with mocked paths, not path authorization."""
+    import gateway.media_guard as media_guard
+
+    monkeypatch.setattr(media_guard, "snapshot_media_file", lambda path: path)
+
+
+
 def _run_async_immediately(coro):
     return asyncio.run(coro)
 

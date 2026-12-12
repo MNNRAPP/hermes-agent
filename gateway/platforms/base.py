@@ -1256,6 +1256,101 @@ def resolve_channel_skills(
     return None
 
 
+# Adapter methods that upload a local file, mapped to the parameter holding
+# the path. Every override is wrapped so the path is authorized and replaced
+# by a private snapshot before the platform code opens it.
+_LOCAL_MEDIA_METHODS = {
+    "send_document": "file_path",
+    "send_image_file": "image_path",
+    "send_voice": "audio_path",
+    "send_video": "video_path",
+    "play_tts": "audio_path",
+}
+
+
+def _guard_local_media_method(func, param_name: str):
+    import functools
+
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return func
+    if param_name not in signature.parameters:
+        positional = [
+            p.name for p in signature.parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+        if len(positional) < 3:
+            return func
+        param_name = positional[2]
+
+    @functools.wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        from gateway.media_guard import MediaPathRejected, release_snapshot, snapshot_media_file
+
+        try:
+            bound = signature.bind(self, *args, **kwargs)
+        except TypeError:
+            return await func(self, *args, **kwargs)
+        original = bound.arguments.get(param_name)
+        if not original:
+            return await func(self, *args, **kwargs)
+        try:
+            snapshot = snapshot_media_file(original)
+        except MediaPathRejected as exc:
+            logger.warning(
+                "[%s] Refusing to send local media %r: %s",
+                getattr(self, "name", type(self).__name__), original, exc,
+            )
+            return SendResult(success=False, error=f"Media file not allowed: {exc}")
+        bound.arguments[param_name] = snapshot
+        try:
+            return await func(*bound.args, **bound.kwargs)
+        finally:
+            release_snapshot(snapshot)
+
+    wrapper._hermes_media_guarded = True
+    return wrapper
+
+
+def _guard_multiple_images_method(func):
+    import functools
+
+    @functools.wraps(func)
+    async def wrapper(self, chat_id, images, *args, **kwargs):
+        from urllib.parse import unquote
+
+        from gateway.media_guard import MediaPathRejected, release_snapshots, snapshot_media_file
+
+        allowed = []
+        created = []
+        for image_url, alt_text in images or []:
+            text = str(image_url or "")
+            if text.startswith(("http://", "https://")):
+                allowed.append((image_url, alt_text))
+                continue
+            local = unquote(text[7:]) if text.startswith("file://") else text
+            try:
+                snapshot = snapshot_media_file(local)
+            except MediaPathRejected as exc:
+                logger.warning(
+                    "[%s] Refusing to send local image %r: %s",
+                    getattr(self, "name", type(self).__name__), local, exc,
+                )
+                continue
+            created.append(snapshot)
+            allowed.append((f"file://{snapshot}" if text.startswith("file://") else snapshot, alt_text))
+        try:
+            if not allowed:
+                return None
+            return await func(self, chat_id, allowed, *args, **kwargs)
+        finally:
+            release_snapshots(created)
+
+    wrapper._hermes_media_guarded = True
+    return wrapper
+
+
 class BasePlatformAdapter(ABC):
     """
     Base class for platform adapters.
@@ -1266,7 +1361,17 @@ class BasePlatformAdapter(ABC):
     - Sending messages/responses
     - Handling media
     """
-    
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        for method_name, param_name in _LOCAL_MEDIA_METHODS.items():
+            func = cls.__dict__.get(method_name)
+            if inspect.iscoroutinefunction(func) and not getattr(func, "_hermes_media_guarded", False):
+                setattr(cls, method_name, _guard_local_media_method(func, param_name))
+        func = cls.__dict__.get("send_multiple_images")
+        if inspect.iscoroutinefunction(func) and not getattr(func, "_hermes_media_guarded", False):
+            setattr(cls, "send_multiple_images", _guard_multiple_images_method(func))
+
     def __init__(self, config: PlatformConfig, platform: Platform):
         self.config = config
         self.platform = platform
