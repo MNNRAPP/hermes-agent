@@ -516,6 +516,32 @@ async def _send_via_adapter(
 
 
 async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None, force_document=False):
+    """Authorize local media, then route the message to the platform sender.
+
+    Each media path is checked by the gateway media guard and replaced by a
+    private snapshot; rejected paths are dropped and never opened.
+    """
+    from gateway.media_guard import release_snapshots, snapshot_media_list
+
+    requested = list(media_files or [])
+    allowed, snapshots = snapshot_media_list(requested)
+    if requested and not allowed and not (message or "").strip():
+        return {"error": "Media file not allowed: only files in the workspace or the Hermes media cache can be sent"}
+    try:
+        return await _route_to_platform(
+            platform,
+            pconfig,
+            chat_id,
+            message,
+            thread_id=thread_id,
+            media_files=allowed,
+            force_document=force_document,
+        )
+    finally:
+        release_snapshots(snapshots)
+
+
+async def _route_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None, force_document=False):
     """Route a message to the appropriate platform sender.
 
     Long messages are automatically chunked to fit within platform limits

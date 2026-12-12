@@ -3274,6 +3274,21 @@ class ConnectionManager:
             except Exception:
                 pass
 
+def _read_authorized_media(path: str) -> bytes:
+    """Read a local file only after the gateway media guard authorizes it."""
+    from gateway.media_guard import MediaPathRejected, release_snapshot, snapshot_media_file
+
+    try:
+        snapshot = snapshot_media_file(path)
+    except MediaPathRejected as exc:
+        raise ValueError(f"Media file not allowed: {exc}") from exc
+    try:
+        with open(snapshot, "rb") as f:
+            return f.read()
+    finally:
+        release_snapshot(snapshot)
+
+
 class MediaSendHandler(ABC):
     """Abstract base class for media send strategies.
 
@@ -3435,11 +3450,8 @@ class ImageFileHandler(MediaSendHandler):
 
     async def acquire_file(self, adapter, **kwargs):
         image_path: str = kwargs["image_path"]
-        if not os.path.isfile(image_path):
-            raise ValueError(f"File not found: {image_path}")
         logger.info("[%s] ImageFileHandler: reading %s", adapter.name, image_path)
-        with open(image_path, "rb") as f:
-            file_bytes = f.read()
+        file_bytes = _read_authorized_media(image_path)
         filename = os.path.basename(image_path) or "image.jpg"
         content_type = guess_mime_type(filename) or "image/jpeg"
         return file_bytes, filename, content_type
@@ -3487,11 +3499,8 @@ class DocumentHandler(MediaSendHandler):
 
     async def acquire_file(self, adapter, **kwargs):
         file_path: str = kwargs["file_path"]
-        if not os.path.isfile(file_path):
-            raise ValueError(f"File not found: {file_path}")
         logger.info("[%s] DocumentHandler: reading %s", adapter.name, file_path)
-        with open(file_path, "rb") as f:
-            file_bytes = f.read()
+        file_bytes = _read_authorized_media(file_path)
         filename = kwargs.get("filename") or os.path.basename(file_path) or "document"
         content_type = guess_mime_type(filename) or "application/octet-stream"
         return file_bytes, filename, content_type

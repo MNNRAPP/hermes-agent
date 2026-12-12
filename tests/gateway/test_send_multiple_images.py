@@ -119,6 +119,15 @@ _ensure_telegram_mock()
 from gateway.platforms.telegram import TelegramAdapter  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _bypass_media_guard(monkeypatch):
+    """These tests cover adapter plumbing with mocked paths, not path authorization."""
+    import gateway.media_guard as media_guard
+
+    monkeypatch.setattr(media_guard, "snapshot_media_file", lambda path: path)
+
+
+
 class TestTelegramMultiImage:
     @pytest.fixture
     def adapter(self):
