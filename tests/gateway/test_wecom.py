@@ -409,11 +409,9 @@ class TestMediaUpload:
 
         class FakeResponse:
             headers = {"content-length": "10"}
+            next_request = None
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb):
+            async def aclose(self):
                 return None
 
             def raise_for_status(self):
@@ -423,7 +421,10 @@ class TestMediaUpload:
                 yield b"abc"
 
         class FakeClient:
-            def stream(self, method, url, headers=None):
+            def build_request(self, method, url, headers=None):
+                return object()
+
+            async def send(self, request, stream=False, follow_redirects=True):
                 return FakeResponse()
 
         adapter = WeComAdapter(PlatformConfig(enabled=True))
