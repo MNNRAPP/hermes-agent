@@ -17,6 +17,15 @@ if _SCRIPTS_DIR not in sys.path:
 
 from _hermes_home import get_hermes_home
 
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+# Exact token URIs Google has issued. Refresh always posts to GOOGLE_TOKEN_URI;
+# a stored token naming any other endpoint is refused rather than followed.
+_ALLOWED_TOKEN_URIS = frozenset({
+    GOOGLE_TOKEN_URI,
+    "https://accounts.google.com/o/oauth2/token",
+    "https://www.googleapis.com/oauth2/v4/token",
+})
+
 
 def get_token_path() -> Path:
     return get_hermes_home() / "google_token.json"
@@ -42,6 +51,12 @@ def refresh_token(token_data: dict) -> dict:
         print("Please re-authenticate by running the Google Workspace setup script.", file=sys.stderr)
         sys.exit(1)
 
+    token_uri = token_data["token_uri"]
+    if not isinstance(token_uri, str) or token_uri not in _ALLOWED_TOKEN_URIS:
+        print("ERROR: google_token.json names a token_uri that is not Google's OAuth endpoint.", file=sys.stderr)
+        print("Refusing to send the refresh token. Re-run the Google Workspace setup script.", file=sys.stderr)
+        sys.exit(1)
+
     params = urllib.parse.urlencode({
         "client_id": token_data["client_id"],
         "client_secret": token_data["client_secret"],
@@ -49,7 +64,7 @@ def refresh_token(token_data: dict) -> dict:
         "grant_type": "refresh_token",
     }).encode()
 
-    req = urllib.request.Request(token_data["token_uri"], data=params)
+    req = urllib.request.Request(GOOGLE_TOKEN_URI, data=params)
     try:
         with urllib.request.urlopen(req) as resp:
             result = json.loads(resp.read())

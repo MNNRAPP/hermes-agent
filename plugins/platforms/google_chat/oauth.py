@@ -166,6 +166,21 @@ _REQUIRED_PACKAGES = [
 # Same trick used by skills/productivity/google-workspace/scripts/setup.py.
 _REDIRECT_URI = "http://localhost:1"
 
+_GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+# Exact URIs Google has written into downloaded client-secret files. The flow
+# always uses _GOOGLE_AUTH_URI / _GOOGLE_TOKEN_URI regardless of which was
+# listed, so the authorization code and client secret only ever go to Google.
+_ALLOWED_AUTH_URIS = frozenset({
+    _GOOGLE_AUTH_URI,
+    "https://accounts.google.com/o/oauth2/v2/auth",
+})
+_ALLOWED_TOKEN_URIS = frozenset({
+    _GOOGLE_TOKEN_URI,
+    "https://accounts.google.com/o/oauth2/token",
+    "https://www.googleapis.com/oauth2/v4/token",
+})
+
 
 # =============================================================================
 # Library API — called from the adapter at runtime
@@ -391,11 +406,9 @@ def store_client_secret(path: str) -> None:
         print("ERROR: File is not valid JSON.")
         sys.exit(1)
 
-    if "installed" not in data and "web" not in data:
-        print(
-            "ERROR: Not a Google OAuth client secret file (missing "
-            "'installed' or 'web' key)."
-        )
+    config, error = _pin_client_config(data)
+    if error:
+        print(f"ERROR: {error}")
         print(
             "Download from: https://console.cloud.google.com/apis/credentials"
         )
@@ -403,8 +416,47 @@ def store_client_secret(path: str) -> None:
 
     target = _client_secret_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, indent=2))
+    target.write_text(json.dumps(config, indent=2))
     print(f"OK: Client secret saved to {target}")
+
+
+def _pin_client_config(data: Any) -> Tuple[Optional[dict], Optional[str]]:
+    """Return ``(config, None)`` pinned to Google's endpoints, or ``(None, error)``."""
+    if not isinstance(data, dict) or ("installed" not in data and "web" not in data):
+        return None, (
+            "Not a Google OAuth client secret file (missing 'installed' or "
+            "'web' key)."
+        )
+    client_type = "web" if "web" in data else "installed"
+    section = data[client_type]
+    if not isinstance(section, dict):
+        return None, "Not a Google OAuth client secret file (malformed client section)."
+    auth_uri = section.get("auth_uri", _GOOGLE_AUTH_URI)
+    if not isinstance(auth_uri, str) or auth_uri not in _ALLOWED_AUTH_URIS:
+        return None, "Client secret file's auth_uri is not Google's OAuth endpoint."
+    token_uri = section.get("token_uri", _GOOGLE_TOKEN_URI)
+    if not isinstance(token_uri, str) or token_uri not in _ALLOWED_TOKEN_URIS:
+        return None, "Client secret file's token_uri is not Google's OAuth endpoint."
+    pinned = dict(section, auth_uri=_GOOGLE_AUTH_URI, token_uri=_GOOGLE_TOKEN_URI)
+    return {client_type: pinned}, None
+
+
+def _load_client_config() -> dict:
+    """Read the stored client secret once and return it pinned to Google's endpoints."""
+    try:
+        data = json.loads(_client_secret_path().read_text())
+    except FileNotFoundError:
+        print("ERROR: No client secret stored. Run --client-secret first.")
+        sys.exit(1)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: Could not read stored client secret: {exc}")
+        sys.exit(1)
+    config, error = _pin_client_config(data)
+    if error:
+        print(f"ERROR: {error}")
+        print("Re-run --client-secret with the file downloaded from Google Cloud Console.")
+        sys.exit(1)
+    return config
 
 
 def _save_pending_auth(*, state: str, code_verifier: str,
@@ -464,15 +516,13 @@ def get_auth_url(email: Optional[str] = None) -> None:
     ``email`` namespaces the pending state so two users can be mid-flow
     in parallel without trampling each other's PKCE verifier.
     """
-    if not _client_secret_path().exists():
-        print("ERROR: No client secret stored. Run --client-secret first.")
-        sys.exit(1)
+    client_config = _load_client_config()
 
     _ensure_deps()
     from google_auth_oauthlib.flow import Flow
 
-    flow = Flow.from_client_secrets_file(
-        str(_client_secret_path()),
+    flow = Flow.from_client_config(
+        client_config,
         scopes=SCOPES,
         redirect_uri=_REDIRECT_URI,
         autogenerate_code_verifier=True,
@@ -492,10 +542,7 @@ def exchange_auth_code(code: str, email: Optional[str] = None) -> None:
     legacy single-user path (kept for the existing CLI entrypoint and for
     pre-multi-user installs).
     """
-    if not _client_secret_path().exists():
-        print("ERROR: No client secret stored. Run --client-secret first.")
-        sys.exit(1)
-
+    client_config = _load_client_config()
     pending_auth = _load_pending_auth(email)
     raw_callback = code
     code, returned_state = _extract_code_and_state(code)
@@ -517,8 +564,8 @@ def exchange_auth_code(code: str, email: Optional[str] = None) -> None:
         if scope_val:
             granted_scopes = scope_val.split()
 
-    flow = Flow.from_client_secrets_file(
-        str(_client_secret_path()),
+    flow = Flow.from_client_config(
+        client_config,
         scopes=granted_scopes,
         redirect_uri=pending_auth.get("redirect_uri", _REDIRECT_URI),
         state=pending_auth["state"],
