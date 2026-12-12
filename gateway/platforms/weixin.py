@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,8 @@ BACKOFF_DELAY_SECONDS = 30
 SESSION_EXPIRED_ERRCODE = -14
 RATE_LIMIT_ERRCODE = -2  # iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
+_REMOTE_MEDIA_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def _is_stale_session_ret(
@@ -1881,10 +1883,26 @@ class WeixinAdapter(BasePlatformAdapter):
         assert self._send_session is not None
         # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
         # "Timeout context manager should be used inside a task" errors.
+        # Redirects are followed by hand so every hop passes is_safe_url()
+        # before it is requested; aiohttp's own redirect handling would not.
         async def _do_fetch():
-            async with self._send_session.get(url) as response:
-                response.raise_for_status()
-                return await response.read()
+            current = url
+            for _ in range(_REMOTE_MEDIA_MAX_REDIRECTS + 1):
+                async with self._send_session.get(current, allow_redirects=False) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise ValueError(f"Redirect without Location header: {current}")
+                        next_url = urljoin(current, location)
+                        if not is_safe_url(next_url):
+                            raise ValueError(
+                                f"Blocked unsafe redirect target (SSRF protection): {next_url}"
+                            )
+                        current = next_url
+                        continue
+                    response.raise_for_status()
+                    return await response.read()
+            raise ValueError(f"Too many redirects fetching remote media: {url}")
         data = await asyncio.wait_for(_do_fetch(), timeout=30)
         suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
