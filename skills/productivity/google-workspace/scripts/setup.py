@@ -84,9 +84,11 @@ def _pin_client_config(data) -> tuple[dict | None, str | None]:
     section = data[client_type]
     if not isinstance(section, dict):
         return None, "Not a Google OAuth client secret file (malformed client section)."
-    if section.get("auth_uri", GOOGLE_AUTH_URI) not in _ALLOWED_AUTH_URIS:
+    auth_uri = section.get("auth_uri", GOOGLE_AUTH_URI)
+    if not isinstance(auth_uri, str) or auth_uri not in _ALLOWED_AUTH_URIS:
         return None, "Client secret file's auth_uri is not Google's OAuth endpoint."
-    if section.get("token_uri", GOOGLE_TOKEN_URI) not in _ALLOWED_TOKEN_URIS:
+    token_uri = section.get("token_uri", GOOGLE_TOKEN_URI)
+    if not isinstance(token_uri, str) or token_uri not in _ALLOWED_TOKEN_URIS:
         return None, "Client secret file's token_uri is not Google's OAuth endpoint."
     pinned = dict(section, auth_uri=GOOGLE_AUTH_URI, token_uri=GOOGLE_TOKEN_URI)
     return {client_type: pinned}, None
