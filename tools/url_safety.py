@@ -248,6 +248,27 @@ def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS
 
 
+def is_safe_resolved_address(hostname: str, ip_str: str) -> bool:
+    """Return True if *hostname* may be connected to at the resolved *ip_str*.
+
+    Applies the same address rules as :func:`is_safe_url` to an address an
+    HTTP client is about to connect to, so connection-level resolvers can
+    enforce the policy on the exact IP they hand to the socket.
+    """
+    try:
+        host = (hostname or "").strip().lower().rstrip(".")
+        if not host or host in _BLOCKED_HOSTNAMES:
+            return False
+        ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
+        if ip in _ALWAYS_BLOCKED_IPS or any(ip in net for net in _ALWAYS_BLOCKED_NETWORKS):
+            return False
+        if _global_allow_private_urls() or host in _TRUSTED_PRIVATE_IP_HOSTS:
+            return True
+        return not _is_blocked_ip(ip)
+    except Exception:
+        return False
+
+
 def is_safe_url(url: str) -> bool:
     """Return True if the URL target is not a private/internal address.
 
