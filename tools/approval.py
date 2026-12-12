@@ -69,6 +69,52 @@ def reset_current_session_key(token: contextvars.Token[str]) -> None:
     _approval_session_key.reset(token)
 
 
+# Hosts that run several agent turns concurrently in one process (ACP) must
+# not signal "an interactive approver is present" through the process-global
+# HERMES_INTERACTIVE env var: one turn ending would clear it for every other
+# turn still running, dropping them into the non-interactive auto-approve
+# path. They bind this context-local flag for the duration of the turn.
+_interactive_approval: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "interactive_approval",
+    default=False,
+)
+
+
+def set_interactive_approval(enabled: bool = True) -> contextvars.Token[bool]:
+    """Mark the current context as having an interactive approval callback."""
+    return _interactive_approval.set(bool(enabled))
+
+
+def reset_interactive_approval(token: contextvars.Token[bool]) -> None:
+    """Restore the prior interactive-approval context."""
+    _interactive_approval.reset(token)
+
+
+def is_interactive_approval_context() -> bool:
+    """True when dangerous commands must go through an interactive approver."""
+    return bool(os.getenv("HERMES_INTERACTIVE")) or _interactive_approval.get()
+
+
+def propagate_interactive_approval(fn):
+    """Wrap *fn* so it runs with the caller's context-local interactive flag.
+
+    Threads do not inherit ContextVars. Wrap callables at the point they are
+    handed to a new thread or executor so work done on behalf of an
+    interactive turn keeps asking the approver instead of auto-approving.
+    """
+    if not _interactive_approval.get():
+        return fn
+
+    def _run(*args, **kwargs):
+        token = _interactive_approval.set(True)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _interactive_approval.reset(token)
+
+    return _run
+
+
 def get_current_session_key(default: str = "default") -> str:
     """Return the active session key, preferring context-local state.
 
@@ -928,7 +974,7 @@ def check_dangerous_command(command: str, env_type: str,
     if is_approved(session_key, pattern_key):
         return {"approved": True, "message": None}
 
-    is_cli = os.getenv("HERMES_INTERACTIVE")
+    is_cli = is_interactive_approval_context()
     is_gateway = _is_gateway_approval_context()
 
     if not is_cli and not is_gateway:
@@ -1056,7 +1102,7 @@ def check_all_command_guards(command: str, env_type: str,
     if is_truthy_value(os.getenv("HERMES_YOLO_MODE")) or is_current_session_yolo_enabled() or approval_mode == "off":
         return {"approved": True, "message": None}
 
-    is_cli = os.getenv("HERMES_INTERACTIVE")
+    is_cli = is_interactive_approval_context()
     is_gateway = _is_gateway_approval_context()
     is_ask = os.getenv("HERMES_EXEC_ASK")
 
