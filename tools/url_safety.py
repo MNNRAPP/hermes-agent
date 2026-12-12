@@ -343,12 +343,13 @@ def _unsafe_redirect_target(response) -> str | None:
     followed, so response hooks on a ``follow_redirects=True`` client must
     resolve the ``Location`` header themselves.
     """
-    if response.status_code not in _REDIRECT_STATUSES:
+    if not response.is_redirect:
         return None
-    location = response.headers.get("location")
-    if not location:
-        return None
-    target = urljoin(str(response.url), location)
+    next_request = getattr(response, "next_request", None)
+    if next_request is not None:
+        target = str(next_request.url)
+    else:
+        target = urljoin(str(response.url), response.headers["location"])
     if is_safe_url(target):
         return None
     return target
@@ -379,16 +380,12 @@ async def aiohttp_get_safe(session, url: str, **kwargs):
     kwargs.pop("allow_redirects", None)
     current = url
     for _ in range(_MAX_SAFE_REDIRECTS + 1):
-        resp = await session.get(current, allow_redirects=False, **kwargs)
-        location = resp.headers.get("Location") if resp.status in _REDIRECT_STATUSES else None
-        if not location:
-            try:
+        async with session.get(current, allow_redirects=False, **kwargs) as resp:
+            location = resp.headers.get("Location") if resp.status in _REDIRECT_STATUSES else None
+            if not location:
                 yield resp
-            finally:
-                resp.release()
-            return
-        resp.release()
-        current = urljoin(str(resp.url), location)
+                return
+            current = urljoin(str(resp.url), location)
         if not is_safe_url(current):
             raise UnsafeRedirectError(
                 f"Blocked redirect to private/internal address: {_url_for_log(current)}"
