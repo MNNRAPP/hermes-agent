@@ -100,6 +100,7 @@ VIDEO_MAX_BYTES = 10 * 1024 * 1024
 VOICE_MAX_BYTES = 2 * 1024 * 1024
 FILE_MAX_BYTES = 20 * 1024 * 1024
 ABSOLUTE_MAX_BYTES = FILE_MAX_BYTES
+MAX_MEDIA_REDIRECTS = 5
 UPLOAD_CHUNK_SIZE = 512 * 1024
 MAX_UPLOAD_CHUNKS = 100
 VOICE_SUPPORTED_MIMES = {"audio/amr"}
@@ -211,7 +212,7 @@ class WeComAdapter(BasePlatformAdapter):
             # Tighter keepalive so idle CLOSE_WAIT drains promptly (#18451).
             from gateway.platforms._http_client_limits import platform_httpx_limits
             self._http_client = httpx.AsyncClient(
-                timeout=30.0, follow_redirects=True, limits=platform_httpx_limits(),
+                timeout=30.0, follow_redirects=False, limits=platform_httpx_limits(),
             )
             await self._open_connection()
             self._mark_connected()
@@ -1052,17 +1053,34 @@ class WeComAdapter(BasePlatformAdapter):
         if not HTTPX_AVAILABLE:
             raise RuntimeError("httpx is required for WeCom media download")
 
-        client = self._http_client or httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+        client = self._http_client or httpx.AsyncClient(timeout=30.0, follow_redirects=False)
         created_client = client is not self._http_client
         try:
-            async with client.stream(
+            request = client.build_request(
                 "GET",
                 url,
                 headers={
                     "User-Agent": "HermesAgent/1.0",
                     "Accept": "*/*",
                 },
-            ) as response:
+            )
+            # Redirects are followed by hand so every hop is checked before
+            # it is requested; automatic following would skip that check.
+            for _ in range(MAX_MEDIA_REDIRECTS + 1):
+                response = await client.send(request, stream=True, follow_redirects=False)
+                next_request = response.next_request
+                if next_request is None:
+                    break
+                await response.aclose()
+                if not is_safe_url(str(next_request.url)):
+                    raise ValueError(
+                        f"Blocked redirect to unsafe URL (SSRF protection): {str(next_request.url)[:80]}"
+                    )
+                request = next_request
+            else:
+                raise ValueError(f"Too many redirects while downloading WeCom media: {url[:80]}")
+
+            try:
                 response.raise_for_status()
                 headers = {key.lower(): value for key, value in response.headers.items()}
                 content_length = headers.get("content-length")
@@ -1080,6 +1098,8 @@ class WeComAdapter(BasePlatformAdapter):
                         )
 
                 return bytes(data), headers
+            finally:
+                await response.aclose()
         finally:
             if created_client:
                 await client.aclose()
