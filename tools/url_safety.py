@@ -243,6 +243,38 @@ def is_always_blocked_url(url: str) -> bool:
         return False
 
 
+def is_safe_resolved_address(
+    hostname: str, ip_str: str, *, allow_private: bool = False
+) -> bool:
+    """Return True if *hostname*, already resolved to *ip_str*, may be connected to.
+
+    For callers that resolve a name once and then connect to that exact
+    address (so a second DNS answer cannot swap the target after the check).
+    Cloud metadata hostnames and link-local / metadata addresses are always
+    refused.  Other private/internal addresses are refused unless
+    *allow_private* is set or the global ``allow_private_urls`` toggle is on.
+    Unparseable addresses are refused.
+    """
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host in _BLOCKED_HOSTNAMES:
+        logger.warning("Blocked request to internal hostname: %s", host)
+        return False
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        logger.warning("Blocked request — unparseable address for %s: %s", host, ip_str)
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip in _ALWAYS_BLOCKED_IPS or any(ip in net for net in _ALWAYS_BLOCKED_NETWORKS):
+        logger.warning("Blocked request to cloud metadata address: %s -> %s", host, ip_str)
+        return False
+    if _is_blocked_ip(ip) and not allow_private and not _global_allow_private_urls():
+        logger.warning("Blocked request to private/internal address: %s -> %s", host, ip_str)
+        return False
+    return True
+
+
 def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     """Return True when a trusted HTTPS hostname may bypass IP-class blocking."""
     return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS

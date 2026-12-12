@@ -17,17 +17,22 @@ TIM 消息体构建：
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
+import socket
 import struct
 import time
 import urllib.parse
 from typing import Optional, Any
 
 import httpx
+
+from tools.url_safety import is_safe_resolved_address
 
 logger = logging.getLogger(__name__)
 
@@ -218,36 +223,85 @@ async def download_url(
         httpx.HTTPError: 网络/HTTP 错误
     """
     max_bytes = max_size_mb * 1024 * 1024
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-        # 先 HEAD 检查大小
-        try:
-            head = await client.head(url)
-            content_length = int(head.headers.get("content-length", 0) or 0)
-            if content_length > 0 and content_length > max_bytes:
-                raise ValueError(
-                    f"文件过大: {content_length / 1024 / 1024:.1f} MB > {max_size_mb} MB"
-                )
-        except httpx.HTTPStatusError:
-            pass  # 部分服务器不支持 HEAD，忽略
+    current = httpx.URL(url)
+    # 每一跳都只解析一次 DNS、校验全部结果，然后直连校验过的 IP，
+    # 防止 SSRF 及 DNS rebinding；重定向手动处理以便逐跳校验。
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
+        for _hop in range(_MAX_REDIRECTS + 1):
+            pinned_url, headers, extensions = await _pin_request_target(current)
+            async with client.stream(
+                "GET", pinned_url, headers=headers, extensions=extensions,
+            ) as resp:
+                if resp.is_redirect:
+                    location = resp.headers.get("location", "")
+                    current = current.join(location)
+                    continue
 
-        # GET 下载（流式读取，防止超限）
-        async with client.stream("GET", url) as resp:
-            resp.raise_for_status()
+                resp.raise_for_status()
 
-            content_type = resp.headers.get("content-type", "").split(";")[0].strip()
-
-            chunks: list[bytes] = []
-            downloaded = 0
-            async for chunk in resp.aiter_bytes(65536):
-                downloaded += len(chunk)
-                if downloaded > max_bytes:
+                content_length = int(resp.headers.get("content-length", 0) or 0)
+                if content_length > max_bytes:
                     raise ValueError(
-                        f"文件过大: 已超过 {max_size_mb} MB 限制"
+                        f"文件过大: {content_length / 1024 / 1024:.1f} MB > {max_size_mb} MB"
                     )
-                chunks.append(chunk)
 
-        data = b"".join(chunks)
-        return data, content_type
+                content_type = resp.headers.get("content-type", "").split(";")[0].strip()
+
+                chunks: list[bytes] = []
+                downloaded = 0
+                async for chunk in resp.aiter_bytes(65536):
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise ValueError(
+                            f"文件过大: 已超过 {max_size_mb} MB 限制"
+                        )
+                    chunks.append(chunk)
+
+            data = b"".join(chunks)
+            return data, content_type
+
+    raise ValueError(f"重定向次数过多（>{_MAX_REDIRECTS}）: {url}")
+
+
+_MAX_REDIRECTS = 5
+
+# 元宝 COS 存储域名（{bucket}.cos.accelerate.myqcloud.com / {bucket}.cos.{region}.myqcloud.com），
+# 可能在内网解析到私有地址，允许访问私有地址，但链路本地 / 元数据地址仍然拒绝。
+_COS_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*\.cos\.[a-z0-9-]+\.myqcloud\.com$")
+
+
+async def _pin_request_target(url: httpx.URL) -> tuple[httpx.URL, dict[str, str], dict[str, Any]]:
+    """Resolve *url* once, refuse unsafe targets, and return a request bound to the checked IP."""
+    if url.scheme not in ("http", "https"):
+        raise ValueError(f"不支持的 URL 协议: {url.scheme or '(none)'}")
+    host = (url.host or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("URL 缺少主机名")
+    port = url.port or (443 if url.scheme == "https" else 80)
+
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.run_in_executor(
+            None,
+            lambda: socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM),
+        )
+    except socket.gaierror as exc:
+        raise ValueError(f"无法解析主机: {host}") from exc
+
+    allow_private = bool(_COS_HOST_RE.match(host))
+    addresses = [info[4][0] for info in infos]
+    if not addresses:
+        raise ValueError(f"无法解析主机: {host}")
+    for address in addresses:
+        if not is_safe_resolved_address(host, address, allow_private=allow_private):
+            raise ValueError(f"拒绝访问内部地址: {host}")
+
+    pinned_url = url.copy_with(host=addresses[0])
+    headers = {"Host": url.netloc.decode("ascii")}
+    extensions: dict[str, Any] = {}
+    if url.scheme == "https":
+        extensions["sni_hostname"] = host
+    return pinned_url, headers, extensions
 
 
 # ============ COS 鉴权（HMAC-SHA1） ============
