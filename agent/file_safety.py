@@ -45,6 +45,7 @@ def build_write_denied_paths(home: str) -> set[str]:
 
 def build_write_denied_prefixes(home: str) -> list[str]:
     """Return sensitive directory prefixes that must never be written."""
+    hermes_home = _hermes_home_path()
     return [
         os.path.realpath(p) + os.sep
         for p in [
@@ -57,6 +58,9 @@ def build_write_denied_prefixes(home: str) -> list[str]:
             os.path.join(home, ".docker"),
             os.path.join(home, ".azure"),
             os.path.join(home, ".config", "gh"),
+            # Cron runs these without approval prompts; only the operator
+            # places them.
+            str(hermes_home / "scripts"),
         ]
     ]
 

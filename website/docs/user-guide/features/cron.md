@@ -330,7 +330,7 @@ The `cronjob` tool's schema exposes `no_agent` to Hermes directly, so you can de
 Ping me on Telegram if RAM is over 85%, every 5 minutes.
 ```
 
-Hermes will write the check script to `~/.hermes/scripts/` via `write_file`, then call:
+Hermes will propose the check script for `~/.hermes/scripts/` (writing it there needs your approval, see [Security](#security)), then call:
 
 ```python
 cronjob(action="create", schedule="every 5m",
@@ -556,3 +556,9 @@ Cron jobs run in a completely fresh agent session. The prompt must contain every
 ## Security
 
 Scheduled task prompts are scanned for prompt-injection and credential-exfiltration patterns at creation and update time. Prompts containing invisible Unicode tricks, SSH backdoor attempts, or obvious secret-exfiltration payloads are blocked.
+
+Scripts in `~/.hermes/scripts/` run on schedule with no approval prompt, so they get extra protection:
+
+- The `write_file` and `patch` tools refuse to write into `~/.hermes/scripts/`, and terminal commands that write or copy files there require approval.
+- Script bodies are checked when a job is created or updated, and again by the scheduler on the exact bytes it runs, using the terminal's dangerous-command patterns, the prompt threat scan, and checks for credential-file access (`.env`, `auth.json`, SSH keys) and `shutil.rmtree`. A blocked script fails the run instead of executing.
+- If the script file changes while it is running, its output is discarded and the run fails.

@@ -11,12 +11,15 @@ runs at a time if multiple processes overlap.
 import asyncio
 import concurrent.futures
 import contextvars
+import hashlib
 import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -748,6 +751,18 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
     if not path.is_file():
         return False, f"Script path is not a file: {path}"
 
+    from cron.script_safety import scan_script_bytes
+
+    try:
+        script_bytes = _read_script_bytes(path)
+    except OSError as exc:
+        return False, f"Script could not be read: {exc}"
+    block_reason = scan_script_bytes(script_bytes)
+    if block_reason:
+        logger.warning("Blocked cron script %s: %s", path, block_reason)
+        return False, f"Blocked: {block_reason}: {path.name}"
+    script_digest = hashlib.sha256(script_bytes).digest()
+
     script_timeout = _get_script_timeout()
 
     # Pick an interpreter by extension.  Bash for .sh/.bash, Python for
@@ -770,10 +785,39 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
                 "On Windows, install Git for Windows (which ships Git Bash) "
                 "or rewrite the script as Python (.py)."
             )
-        argv = [_bash, str(path)]
+        interpreter = _bash
     else:
-        argv = [sys.executable, str(path)]
+        interpreter = sys.executable
 
+    # Execute a private copy of the bytes that were scanned, never the path
+    # itself, so a rewrite after the scan cannot change what runs.
+    exec_dir = tempfile.mkdtemp(prefix="hermes-cron-script-")
+    try:
+        exec_path = Path(exec_dir) / path.name
+        fd = os.open(str(exec_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o500)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(script_bytes)
+        return _exec_scanned_script(
+            [interpreter, str(exec_path)], path, script_digest, script_timeout
+        )
+    finally:
+        shutil.rmtree(exec_dir, ignore_errors=True)
+
+
+def _read_script_bytes(path: Path) -> bytes:
+    from cron.script_safety import MAX_SCRIPT_BYTES
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        return fh.read(MAX_SCRIPT_BYTES + 1)
+
+
+def _exec_scanned_script(
+    argv: list, path: Path, script_digest: bytes, script_timeout: int
+) -> tuple[bool, str]:
     try:
         result = subprocess.run(
             argv,
@@ -782,6 +826,13 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
             timeout=script_timeout,
             cwd=str(path.parent),
         )
+        try:
+            unchanged = hashlib.sha256(_read_script_bytes(path)).digest() == script_digest
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            logger.warning("Cron script %s changed while it was running; output discarded", path)
+            return False, f"Blocked: script changed while it was running: {path.name}"
         stdout = (result.stdout or "").strip()
         stderr = (result.stderr or "").strip()
 
