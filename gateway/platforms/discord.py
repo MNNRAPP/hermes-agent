@@ -10,6 +10,7 @@ Uses discord.py library for:
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -66,6 +67,38 @@ from gateway.platforms.base import (
     SUPPORTED_DOCUMENT_TYPES,
 )
 from tools.url_safety import is_safe_url
+
+_MAX_DOWNLOAD_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+@contextlib.asynccontextmanager
+async def _ssrf_safe_get(session, url: str, **kwargs):
+    """``session.get`` that re-validates every redirect hop with ``is_safe_url``.
+
+    aiohttp follows redirects without consulting our SSRF guard, so a public
+    URL could 302 to a private or metadata address. Redirects are followed
+    manually and each ``Location`` must pass ``is_safe_url`` before it is
+    requested; the redirect body is never read.
+    """
+    from urllib.parse import urljoin, urlparse
+
+    kwargs.pop("allow_redirects", None)
+    current = url
+    for _ in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+        async with session.get(current, allow_redirects=False, **kwargs) as resp:
+            if resp.status not in _REDIRECT_STATUSES:
+                yield resp
+                return
+            status = resp.status
+            location = resp.headers.get("Location")
+            response_url = str(resp.url)
+        if not location:
+            raise ValueError(f"Redirect without Location (HTTP {status})")
+        current = urljoin(response_url, location)
+        if urlparse(current).scheme.lower() not in ("http", "https") or not is_safe_url(current):
+            raise ValueError("Blocked redirect to unsafe URL (SSRF protection)")
+    raise ValueError(f"Too many redirects (> {_MAX_DOWNLOAD_REDIRECTS})")
 
 
 def _clean_discord_id(entry: str) -> str:
@@ -1714,8 +1747,9 @@ class DiscordAdapter(BasePlatformAdapter):
                             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
                             if aiohttp_session is None:
                                 aiohttp_session = _aiohttp.ClientSession(**_sess_kw)
-                            async with aiohttp_session.get(
-                                image_url, timeout=_aiohttp.ClientTimeout(total=30), **_req_kw,
+                            async with _ssrf_safe_get(
+                                aiohttp_session, image_url,
+                                timeout=_aiohttp.ClientTimeout(total=30), **_req_kw,
                             ) as resp:
                                 if resp.status != 200:
                                     logger.warning(
@@ -2538,7 +2572,7 @@ class DiscordAdapter(BasePlatformAdapter):
             _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
             async with aiohttp.ClientSession(**_sess_kw) as session:
-                async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw) as resp:
+                async with _ssrf_safe_get(session, image_url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw) as resp:
                     if resp.status != 200:
                         raise Exception(f"Failed to download image: HTTP {resp.status}")
 
@@ -2617,7 +2651,7 @@ class DiscordAdapter(BasePlatformAdapter):
             _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
             async with aiohttp.ClientSession(**_sess_kw) as session:
-                async with session.get(animation_url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw) as resp:
+                async with _ssrf_safe_get(session, animation_url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw) as resp:
                     if resp.status != 200:
                         raise Exception(f"Failed to download animation: HTTP {resp.status}")
 
@@ -4149,7 +4183,8 @@ class DiscordAdapter(BasePlatformAdapter):
         _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         async with aiohttp.ClientSession(**_sess_kw) as session:
-            async with session.get(
+            async with _ssrf_safe_get(
+                session,
                 att.url,
                 timeout=aiohttp.ClientTimeout(total=30),
                 **_req_kw,
