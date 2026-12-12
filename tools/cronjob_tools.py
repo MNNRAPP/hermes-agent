@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from hermes_constants import display_hermes_home
+from tools.approval import is_interactive_approval_context
 
 logger = logging.getLogger(__name__)
 
@@ -649,7 +650,7 @@ def check_cronjob_requirements() -> bool:
     so no external crontab executable is required.
     """
     return bool(
-        os.getenv("HERMES_INTERACTIVE")
+        is_interactive_approval_context()
         or os.getenv("HERMES_GATEWAY_SESSION")
         or os.getenv("HERMES_EXEC_ASK")
     )
