@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Union
 from urllib.parse import urlparse
@@ -80,6 +81,47 @@ def atomic_replace(tmp_path: Union[str, Path], target: Union[str, Path]) -> str:
     real_path = os.path.realpath(target_str) if os.path.islink(target_str) else target_str
     os.replace(str(tmp_path), real_path)
     return real_path
+
+
+def atomic_private_write(
+    path: Union[str, Path],
+    content: str,
+    *,
+    encoding: str = "utf-8",
+) -> Path:
+    """Atomically write *content* to *path* readable by the owner only.
+
+    For credential files (OAuth tokens, client secrets).  The parent
+    directory is tightened to 0o700 before anything is written, and the
+    temp file is created 0o600 by the same ``open()`` that writes it, so
+    the process umask never decides who can read the secret and there is
+    no window between create and a later ``chmod``.
+    """
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    fd = os.open(
+        str(tmp_path),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        stat.S_IRUSR | stat.S_IWUSR,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        atomic_replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def atomic_json_write(
