@@ -442,8 +442,11 @@ def http_request(
     Behavior:
       - Retries on connection errors and on HTTP statuses in RETRY_STATUS_CODES,
         with exponential backoff + jitter.
-      - For cross-host redirects, drops Authorization-style headers (so signed
-        URLs don't leak the API key to S3/CloudFront).
+      - Follows a redirect to another host only when it is HTTPS to an
+        allowed object-storage host (see REDIRECT_ALLOWED_HOST_PATTERNS), and
+        drops Authorization-style headers on that hop so signed URLs don't
+        leak the API key. Other cross-host redirects are refused and the 3xx
+        response is returned unfollowed.
       - When `stream=True` and `sink` is a Path, streams the response body to
         disk in 64 KiB chunks instead of buffering.
 
@@ -466,7 +469,7 @@ def http_request(
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
-            resp = _http_once(
+            resp = _http_with_redirects(
                 method=method, url=url, headers=headers,
                 json_body=json_body, data=data, files=files, form=form,
                 timeout=timeout, follow_redirects=follow_redirects,
@@ -491,16 +494,132 @@ def http_request(
 
 _SENSITIVE_HEADERS = ("x-api-key", "authorization", "cookie")
 
+REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+MAX_REDIRECTS = 10
+
+# Hosts a redirect may leave the requested server for. Comfy Cloud's
+# `/api/view` answers with a 302 to a signed object-storage URL; nothing else
+# legitimately sends the client to another host. Any other cross-host
+# redirect (including every IP literal) is refused, because the client runs
+# on the agent machine and would otherwise fetch loopback, link-local,
+# private, or cloud-metadata addresses on the redirecting server's behalf.
+REDIRECT_ALLOWED_HOST_PATTERNS = tuple(re.compile(p) for p in (
+    r"^(?:[a-z0-9-]+\.)*s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$",
+    r"^[a-z0-9-]+\.cloudfront\.net$",
+    r"^(?:[a-z0-9-]+\.)*storage\.googleapis\.com$",
+))
+
+
+def _origin_key(parsed) -> tuple[str, str, int | None]:
+    scheme = (parsed.scheme or "").lower()
+    port = parsed.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parsed.hostname or "").lower(), port
+
+
+def _is_allowed_storage_host(host: str) -> bool:
+    return any(p.fullmatch(host) for p in REDIRECT_ALLOWED_HOST_PATTERNS)
+
+
+def _vet_redirect(current_url: str, location: str) -> tuple[str, bool] | None:
+    """Return (normalized next URL, same_origin) or None if the hop is refused.
+
+    The next URL is rebuilt from the parsed components so the request goes to
+    exactly the host that was checked here, regardless of how the HTTP
+    library would have parsed the raw `Location` value.
+    """
+    from urllib.parse import urljoin, urlunparse
+
+    if not location or any(c in location for c in "\\\r\n\t\x00"):
+        return None
+    try:
+        target = urlparse(urljoin(current_url, location.strip()))
+        cur = urlparse(current_url)
+        target_port = target.port
+    except ValueError:
+        return None
+    scheme = (target.scheme or "").lower()
+    host = (target.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if target.username is not None or target.password is not None:
+        return None
+
+    cur_scheme, cur_host, cur_port = _origin_key(cur)
+    _, _, new_port = _origin_key(target)
+    same_origin = host == cur_host and (
+        (scheme == cur_scheme and new_port == cur_port)
+        # http -> https upgrade on default ports, same host
+        or (cur_scheme == "http" and scheme == "https"
+            and cur_port == 80 and new_port == 443)
+    )
+    if not same_origin:
+        if scheme != "https" or new_port != 443 or not _is_allowed_storage_host(host):
+            return None
+
+    netloc_host = f"[{host}]" if ":" in host else host
+    netloc = f"{netloc_host}:{target_port}" if target_port is not None else netloc_host
+    next_url = urlunparse((scheme, netloc, target.path or "/", target.params,
+                           target.query, ""))
+    return next_url, same_origin
+
+
+def _http_with_redirects(
+    *, method: str, url: str, headers: dict[str, str],
+    json_body: Any, data: bytes | None, files: dict | None, form: dict | None,
+    timeout: float, follow_redirects: bool,
+    stream: bool, sink: Path | None,
+) -> HTTPResponse:
+    """Run one request, following redirects only to vetted destinations.
+
+    The underlying transports never follow redirects themselves, so every
+    hop is checked here before any connection to the new host is made.
+    A refused redirect is returned as-is (3xx status, original URL).
+    """
+    current_url = url
+    cur_method = method
+    cur_headers = dict(headers)
+    body_kwargs: dict[str, Any] = {
+        "json_body": json_body, "data": data, "files": files, "form": form,
+    }
+    for _hop in range(MAX_REDIRECTS + 1):
+        resp = _http_once(
+            method=cur_method, url=current_url, headers=cur_headers,
+            timeout=timeout, stream=stream, sink=sink, **body_kwargs,
+        )
+        if resp.status not in REDIRECT_STATUS_CODES or not follow_redirects:
+            return resp
+        location = next((v for k, v in resp.headers.items()
+                         if k.lower() == "location"), "")
+        vetted = _vet_redirect(current_url, location)
+        if vetted is None:
+            print(f"refusing redirect from {current_url} to {location!r}",
+                  file=sys.stderr)
+            return resp
+        next_url, same_origin = vetted
+        if not same_origin:
+            cur_headers = {k: v for k, v in cur_headers.items()
+                           if k.lower() not in _SENSITIVE_HEADERS}
+        if resp.status == 303 or (resp.status in (301, 302) and cur_method != "HEAD"):
+            if cur_method != "GET" or any(v is not None for v in body_kwargs.values()):
+                cur_headers = {k: v for k, v in cur_headers.items()
+                               if k.lower() not in ("content-type", "content-length")}
+            cur_method = "GET" if cur_method != "HEAD" else "HEAD"
+            body_kwargs = {"json_body": None, "data": None, "files": None, "form": None}
+        current_url = next_url
+    print(f"too many redirects starting from {url}", file=sys.stderr)
+    return resp
+
 
 if HAS_REQUESTS:
     class _StripSensitiveOnRedirectSession(requests.Session):
         """Session that drops sensitive headers on cross-host redirects.
 
-        `requests` already strips `Authorization` cross-host (rebuild_auth),
-        but it does NOT strip custom headers like `X-API-Key`. We override
-        `rebuild_auth` to additionally strip every header in
-        `_SENSITIVE_HEADERS` when the destination is a different host —
-        critical when ComfyUI Cloud's `/api/view` redirects to a signed S3 URL.
+        `_http_once` disables redirect following, so this only matters if a
+        redirect is ever followed by `requests` itself. `requests` strips
+        `Authorization` cross-host (rebuild_auth) but not custom headers like
+        `X-API-Key`; this also strips every header in `_SENSITIVE_HEADERS`.
         """
 
         def rebuild_auth(self, prepared_request, response):  # type: ignore[override]
@@ -523,14 +642,14 @@ if HAS_REQUESTS:
 def _http_once(
     *, method: str, url: str, headers: dict[str, str],
     json_body: Any, data: bytes | None, files: dict | None, form: dict | None,
-    timeout: float, follow_redirects: bool,
+    timeout: float,
     stream: bool, sink: Path | None,
 ) -> HTTPResponse:
-    """One HTTP attempt. No retry."""
+    """One HTTP attempt. No retry, and redirects are never followed here."""
     if HAS_REQUESTS:
         kwargs: dict[str, Any] = {
             "method": method, "url": url, "headers": headers,
-            "timeout": timeout, "allow_redirects": follow_redirects,
+            "timeout": timeout, "allow_redirects": False,
         }
         if json_body is not None:
             kwargs["json"] = json_body
@@ -542,11 +661,10 @@ def _http_once(
         if stream:
             kwargs["stream"] = True
 
-        # Use the subclass that strips sensitive headers cross-host
         with _StripSensitiveOnRedirectSession() as s:
             try:
                 r = s.request(**kwargs)
-                if stream and sink is not None:
+                if stream and sink is not None and r.status_code not in REDIRECT_STATUS_CODES:
                     sink.parent.mkdir(parents=True, exist_ok=True)
                     with sink.open("wb") as f:
                         for chunk in r.iter_content(DOWNLOAD_CHUNK_SIZE):
@@ -576,30 +694,13 @@ def _http_once(
         body_bytes = data
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
 
-    # urllib follows redirects by default. We need to:
-    # 1) intercept cross-host redirects and drop X-API-Key
-    # 2) optionally NOT follow redirects when follow_redirects=False
-    class _RedirectHandler(urllib.request.HTTPRedirectHandler):
-        def __init__(self, original_host: str, follow: bool):
-            self.original_host = original_host
-            self.follow = follow
-
+    # urllib follows redirects by default; returning None surfaces the 3xx as
+    # an HTTPError so _http_with_redirects can vet the next hop.
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req2, fp, code, msg, hdrs, newurl):
-            if not self.follow:
-                return None
-            new_host = (urlparse(newurl).hostname or "").lower()
-            if new_host != self.original_host:
-                # Build a new request with cleaned headers
-                clean_headers = {
-                    k: v for k, v in req2.header_items()
-                    if k.lower() not in ("x-api-key", "authorization", "cookie")
-                }
-                new_req = urllib.request.Request(newurl, headers=clean_headers, method="GET")
-                return new_req
-            return super().redirect_request(req2, fp, code, msg, hdrs, newurl)
+            return None
 
-    original_host = (urlparse(url).hostname or "").lower()
-    opener = urllib.request.build_opener(_RedirectHandler(original_host, follow_redirects))
+    opener = urllib.request.build_opener(_NoRedirectHandler())
 
     try:
         resp = opener.open(req, timeout=timeout)
