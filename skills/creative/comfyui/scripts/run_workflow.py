@@ -404,9 +404,9 @@ class ComfyRunner:
 
         # Stream download. Two-step for cloud: get the 302, then fetch signed URL
         # so we don't accidentally send X-API-Key to the storage backend.
-        # The HTTP transport already strips X-API-Key on cross-host redirect
-        # via _strip_api_key_on_redirect, so a single follow_redirects=True call
-        # is safe AND simpler.
+        # The HTTP transport only follows cross-host redirects to allowed
+        # storage hosts and strips X-API-Key on that hop, so a single
+        # follow_redirects=True call is safe AND simpler.
         r = http_request(
             "GET", url, headers=self.headers,
             timeout=600, retries=3, follow_redirects=True,
