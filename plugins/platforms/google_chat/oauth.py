@@ -89,6 +89,29 @@ except (ModuleNotFoundError, ImportError):
         except ValueError:
             return str(home)
 
+try:
+    from utils import atomic_private_write as _write_private
+except (ModuleNotFoundError, ImportError):
+    def _write_private(path: Path, content: str) -> Path:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_path, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return path
+
 
 def _hermes_home() -> Path:
     """Resolve HERMES_HOME at call time (NOT module import).
@@ -298,12 +321,12 @@ def list_authorized_emails() -> List[str]:
 def _persist_credentials(creds: Any, token_path: Path) -> None:
     """Atomic-ish JSON write of refreshed credentials."""
     try:
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(
+        _write_private(
+            token_path,
             json.dumps(
                 _normalize_authorized_user_payload(json.loads(creds.to_json())),
                 indent=2,
-            )
+            ),
         )
     except Exception:
         logger.debug(
@@ -402,16 +425,15 @@ def store_client_secret(path: str) -> None:
         sys.exit(1)
 
     target = _client_secret_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, indent=2))
+    _write_private(target, json.dumps(data, indent=2))
     print(f"OK: Client secret saved to {target}")
 
 
 def _save_pending_auth(*, state: str, code_verifier: str,
                       email: Optional[str] = None) -> None:
     pending = _pending_auth_path(email)
-    pending.parent.mkdir(parents=True, exist_ok=True)
-    pending.write_text(
+    _write_private(
+        pending,
         json.dumps(
             {
                 "state": state,
@@ -420,7 +442,7 @@ def _save_pending_auth(*, state: str, code_verifier: str,
                 "email": email or "",
             },
             indent=2,
-        )
+        ),
     )
 
 
@@ -548,8 +570,7 @@ def exchange_auth_code(code: str, email: Optional[str] = None) -> None:
         token_payload["scopes"] = granted_scopes
 
     token_path = _token_path(email)
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(json.dumps(token_payload, indent=2))
+    _write_private(token_path, json.dumps(token_payload, indent=2))
     _pending_auth_path(email).unlink(missing_ok=True)
 
     print(f"OK: Authenticated. Token saved to {token_path}")
