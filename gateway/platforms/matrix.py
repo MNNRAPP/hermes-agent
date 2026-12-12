@@ -1085,7 +1085,12 @@ class MatrixAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         """Download an image URL and upload it to Matrix."""
-        from tools.url_safety import is_safe_url
+        from tools.url_safety import (
+            UnsafeRedirectError,
+            aiohttp_get_safe,
+            async_check_redirect,
+            is_safe_url,
+        )
 
         if not is_safe_url(image_url):
             logger.warning("Matrix: blocked unsafe image URL (SSRF protection)")
@@ -1099,7 +1104,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 import aiohttp as _aiohttp
                 _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(self._proxy_url)
                 async with _aiohttp.ClientSession(**_sess_kw) as http:
-                    async with http.get(
+                    async with aiohttp_get_safe(
+                        http,
                         image_url,
                         timeout=_aiohttp.ClientTimeout(total=30),
                         **_req_kw,
@@ -1115,12 +1121,17 @@ class MatrixAdapter(BasePlatformAdapter):
                 _httpx_kw: dict = {}
                 if self._proxy_url:
                     _httpx_kw["proxy"] = self._proxy_url
-                async with httpx.AsyncClient(**_httpx_kw) as http:
+                async with httpx.AsyncClient(
+                    event_hooks={"response": [async_check_redirect]}, **_httpx_kw
+                ) as http:
                     resp = await http.get(image_url, follow_redirects=True, timeout=30)
                     resp.raise_for_status()
                     data = resp.content
                     ct = resp.headers.get("content-type", "image/png")
                     fname = image_url.rsplit("/", 1)[-1].split("?")[0] or "image.png"
+        except UnsafeRedirectError as exc:
+            logger.warning("Matrix: %s", exc)
+            return SendResult(success=False, error=str(exc))
         except Exception as exc:
             logger.warning("Matrix: failed to download image %s: %s", image_url, exc)
             return await self.send(

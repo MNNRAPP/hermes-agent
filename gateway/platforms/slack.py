@@ -1063,6 +1063,7 @@ class SlackAdapter(BasePlatformAdapter):
             import httpx as _httpx
             from urllib.parse import unquote as _unquote
             from tools.url_safety import is_safe_url as _is_safe_url
+            from tools.url_safety import async_check_redirect as _check_redirect
         except Exception:
             await super().send_multiple_images(chat_id, images, metadata, human_delay)
             return
@@ -1079,7 +1080,11 @@ class SlackAdapter(BasePlatformAdapter):
             file_uploads: List[Dict[str, Any]] = []
             initial_comment_parts: List[str] = []
             try:
-                async with _httpx.AsyncClient(timeout=30.0, follow_redirects=True) as http_client:
+                async with _httpx.AsyncClient(
+                    timeout=30.0,
+                    follow_redirects=True,
+                    event_hooks={"response": [_check_redirect]},
+                ) as http_client:
                     for image_url, alt_text in chunk:
                         if alt_text:
                             initial_comment_parts.append(alt_text)
@@ -1428,19 +1433,13 @@ class SlackAdapter(BasePlatformAdapter):
 
         try:
             import httpx
-
-            async def _ssrf_redirect_guard(response):
-                """Re-check redirect targets so public URLs cannot bounce into private IPs."""
-                if response.is_redirect and response.next_request:
-                    redirect_url = str(response.next_request.url)
-                    if not is_safe_url(redirect_url):
-                        raise ValueError("Blocked redirect to private/internal address")
+            from tools.url_safety import async_check_redirect
 
             # Download the image first
             async with httpx.AsyncClient(
                 timeout=30.0,
                 follow_redirects=True,
-                event_hooks={"response": [_ssrf_redirect_guard]},
+                event_hooks={"response": [async_check_redirect]},
             ) as client:
                 response = await client.get(image_url)
                 response.raise_for_status()

@@ -41,6 +41,7 @@ from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
 from hermes_constants import get_hermes_dir
 from tools.debug_helpers import DebugSession
 from tools.website_policy import check_website_access
+from tools.url_safety import async_check_redirect
 import sys
 
 logger = logging.getLogger(__name__)
@@ -147,22 +148,6 @@ async def _download_image(image_url: str, destination: Path, max_retries: int = 
     # Create parent directories if they don't exist
     destination.parent.mkdir(parents=True, exist_ok=True)
     
-    async def _ssrf_redirect_guard(response):
-        """Re-validate each redirect target to prevent redirect-based SSRF.
-
-        Without this, an attacker can host a public URL that 302-redirects
-        to http://169.254.169.254/ and bypass the pre-flight is_safe_url check.
-
-        Must be async because httpx.AsyncClient awaits event hooks.
-        """
-        if response.is_redirect and response.next_request:
-            redirect_url = str(response.next_request.url)
-            from tools.url_safety import is_safe_url
-            if not is_safe_url(redirect_url):
-                raise ValueError(
-                    f"Blocked redirect to private/internal address: {redirect_url}"
-                )
-
     last_error = None
     for attempt in range(max_retries):
         try:
@@ -176,7 +161,7 @@ async def _download_image(image_url: str, destination: Path, max_retries: int = 
             async with httpx.AsyncClient(
                 timeout=_VISION_DOWNLOAD_TIMEOUT,
                 follow_redirects=True,
-                event_hooks={"response": [_ssrf_redirect_guard]},
+                event_hooks={"response": [async_check_redirect]},
             ) as client:
                 response = await client.get(
                     image_url,
@@ -1097,15 +1082,6 @@ async def _download_video(video_url: str, destination: Path, max_retries: int = 
 
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    async def _ssrf_redirect_guard(response):
-        if response.is_redirect and response.next_request:
-            redirect_url = str(response.next_request.url)
-            from tools.url_safety import is_safe_url
-            if not is_safe_url(redirect_url):
-                raise ValueError(
-                    f"Blocked redirect to private/internal address: {redirect_url}"
-                )
-
     last_error = None
     for attempt in range(max_retries):
         try:
@@ -1116,7 +1092,7 @@ async def _download_video(video_url: str, destination: Path, max_retries: int = 
             async with httpx.AsyncClient(
                 timeout=60.0,
                 follow_redirects=True,
-                event_hooks={"response": [_ssrf_redirect_guard]},
+                event_hooks={"response": [async_check_redirect]},
             ) as client:
                 response = await client.get(
                     video_url,
