@@ -133,6 +133,29 @@ _CRYPTO_DB_PATH = _STORE_DIR / "crypto.db"
 # Grace period: ignore messages older than this many seconds before startup.
 _STARTUP_GRACE_SECONDS = 5
 
+_MAX_IMAGE_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _checked_redirect_target(current_url: str, location: Optional[str]) -> str:
+    """Resolve a redirect Location and refuse it unless it passes is_safe_url.
+
+    The HTTP clients in send_image never follow redirects on their own, so
+    every hop is validated here before any connection is made to it.
+    """
+    from urllib.parse import urljoin, urlparse
+
+    from tools.url_safety import is_safe_url
+
+    if not location:
+        raise ValueError("redirect without Location header")
+    target = urljoin(current_url, location.strip())
+    if urlparse(target).scheme.lower() not in ("http", "https"):
+        raise ValueError("blocked redirect to non-HTTP URL")
+    if not is_safe_url(target):
+        raise ValueError("blocked redirect to private/internal address")
+    return target
+
 _OUTBOUND_MENTION_RE = re.compile(
     r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)"
 )
@@ -1099,28 +1122,48 @@ class MatrixAdapter(BasePlatformAdapter):
                 import aiohttp as _aiohttp
                 _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(self._proxy_url)
                 async with _aiohttp.ClientSession(**_sess_kw) as http:
-                    async with http.get(
-                        image_url,
-                        timeout=_aiohttp.ClientTimeout(total=30),
-                        **_req_kw,
-                    ) as resp:
-                        resp.raise_for_status()
-                        data = await resp.read()
-                        ct = resp.content_type or "image/png"
-                        fname = (
-                            image_url.rsplit("/", 1)[-1].split("?")[0] or "image.png"
-                        )
+                    current_url = image_url
+                    for _ in range(_MAX_IMAGE_REDIRECTS + 1):
+                        async with http.get(
+                            current_url,
+                            allow_redirects=False,
+                            timeout=_aiohttp.ClientTimeout(total=30),
+                            **_req_kw,
+                        ) as resp:
+                            if resp.status in _REDIRECT_STATUSES:
+                                current_url = _checked_redirect_target(
+                                    current_url, resp.headers.get("Location")
+                                )
+                                continue
+                            resp.raise_for_status()
+                            data = await resp.read()
+                            ct = resp.content_type or "image/png"
+                            break
+                    else:
+                        raise ValueError("too many redirects")
             except ImportError:
                 import httpx
                 _httpx_kw: dict = {}
                 if self._proxy_url:
                     _httpx_kw["proxy"] = self._proxy_url
-                async with httpx.AsyncClient(**_httpx_kw) as http:
-                    resp = await http.get(image_url, follow_redirects=True, timeout=30)
-                    resp.raise_for_status()
-                    data = resp.content
-                    ct = resp.headers.get("content-type", "image/png")
-                    fname = image_url.rsplit("/", 1)[-1].split("?")[0] or "image.png"
+                async with httpx.AsyncClient(follow_redirects=False, **_httpx_kw) as http:
+                    current_url = image_url
+                    for _ in range(_MAX_IMAGE_REDIRECTS + 1):
+                        resp = await http.get(
+                            current_url, follow_redirects=False, timeout=30
+                        )
+                        if resp.status_code in _REDIRECT_STATUSES:
+                            current_url = _checked_redirect_target(
+                                current_url, resp.headers.get("location")
+                            )
+                            continue
+                        resp.raise_for_status()
+                        data = resp.content
+                        ct = resp.headers.get("content-type", "image/png")
+                        break
+                    else:
+                        raise ValueError("too many redirects")
+            fname = image_url.rsplit("/", 1)[-1].split("?")[0] or "image.png"
         except Exception as exc:
             logger.warning("Matrix: failed to download image %s: %s", image_url, exc)
             return await self.send(
