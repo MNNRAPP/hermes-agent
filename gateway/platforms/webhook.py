@@ -19,7 +19,8 @@ Each route defines:
     and sub-second delivery matter more than agent reasoning.
 
 Security:
-  - HMAC secret is required per route (validated at startup)
+  - HMAC secret is required per route (validated at startup, and on every
+    hot reload of agent-created subscriptions)
   - Rate limiting per route (fixed-window, configurable)
   - Idempotency cache prevents duplicate agent runs on webhook retries
   - Body size limits checked before reading payload
@@ -134,6 +135,38 @@ class WebhookAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def _route_secret(self, route: dict) -> Any:
+        """Effective HMAC secret for a route.
+
+        Only an omitted ``secret`` key inherits the global secret; an explicit
+        empty or null value is an override, not a fallback.
+        """
+        if "secret" in route:
+            return route["secret"]
+        return self._global_secret
+
+    def _route_auth_error(self, route: Any) -> Optional[str]:
+        """Why a route may not be served on this listener, or None if it may.
+
+        On a non-loopback bind every route must carry a real HMAC secret.
+        Unauthenticated routes (empty or INSECURE_NO_AUTH) are only served
+        on loopback.
+        """
+        if not isinstance(route, dict):
+            return "route definition is not an object"
+        secret = self._route_secret(route)
+        if secret is not None and not isinstance(secret, str):
+            return "secret is not a string"
+        if secret and secret != _INSECURE_NO_AUTH:
+            return None
+        if _is_loopback_host(self._host):
+            return None
+        if not secret:
+            return f"no HMAC secret on non-loopback host '{self._host}'"
+        return (
+            f"{_INSECURE_NO_AUTH} secret on non-loopback host '{self._host}'"
+        )
 
     async def connect(self) -> bool:
         # Load agent-created subscriptions before validating
@@ -307,11 +340,21 @@ class WebhookAdapter(BasePlatformAdapter):
             data = json.loads(subs_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
-            # Merge: static routes take precedence over dynamic ones
-            self._dynamic_routes = {
-                k: v for k, v in data.items()
-                if k not in self._static_routes
-            }
+            # Merge: static routes take precedence over dynamic ones.
+            # Dynamic routes are validated here, on the same parsed data that
+            # gets served, because they never pass through connect()'s checks.
+            dynamic: Dict[str, dict] = {}
+            for k, v in data.items():
+                if k in self._static_routes:
+                    continue
+                error = self._route_auth_error(v)
+                if error:
+                    logger.warning(
+                        "[webhook] Ignoring dynamic route '%s': %s", k, error
+                    )
+                    continue
+                dynamic[k] = v
+            self._dynamic_routes = dynamic
             self._routes = {**self._dynamic_routes, **self._static_routes}
             self._dynamic_routes_mtime = mtime
             logger.info(
@@ -350,8 +393,10 @@ class WebhookAdapter(BasePlatformAdapter):
             logger.error("[webhook] Failed to read body: %s", e)
             return web.json_response({"error": "Bad request"}, status=400)
 
-        # Validate HMAC signature FIRST (skip for INSECURE_NO_AUTH testing mode)
-        secret = route_config.get("secret", self._global_secret)
+        # Validate HMAC signature FIRST (skip for INSECURE_NO_AUTH testing mode).
+        # Unauthenticated routes are refused on public binds by connect()
+        # (static) and _reload_dynamic_routes() (dynamic).
+        secret = self._route_secret(route_config)
         if secret and secret != _INSECURE_NO_AUTH:
             if not self._validate_signature(request, raw_body, secret):
                 logger.warning(
