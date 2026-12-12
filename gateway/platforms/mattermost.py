@@ -49,6 +49,88 @@ _RECONNECT_BASE_DELAY = 2.0
 _RECONNECT_MAX_DELAY = 60.0
 _RECONNECT_JITTER = 0.2
 
+_MAX_DOWNLOAD_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class _BlockedAddressError(OSError):
+    """A download host resolved to an address the URL safety policy forbids."""
+
+
+def _safe_download_session():
+    """Return a ClientSession for untrusted URLs that never follows redirects
+    on its own and only connects to addresses that pass the URL safety policy.
+
+    Validation happens in the resolver, so the IP that was checked is the IP
+    the socket connects to (no DNS-rebinding window between check and use).
+    """
+    import socket
+
+    import aiohttp
+    from aiohttp.abc import AbstractResolver
+
+    from tools.url_safety import is_safe_resolved_address
+
+    class _SafeResolver(AbstractResolver):
+        def __init__(self) -> None:
+            self._inner = aiohttp.ThreadedResolver()
+
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            infos = await self._inner.resolve(host, port, family)
+            for info in infos:
+                if not is_safe_resolved_address(host, info["host"]):
+                    raise _BlockedAddressError(f"blocked address for {host}")
+            return infos
+
+        async def close(self) -> None:
+            await self._inner.close()
+
+    connector = aiohttp.TCPConnector(resolver=_SafeResolver(), use_dns_cache=False)
+    return aiohttp.ClientSession(connector=connector)
+
+
+async def _fetch_untrusted_url(
+    session: Any, url: str, timeout: float = 30.0
+) -> Optional[Tuple[int, Optional[bytes], str]]:
+    """GET *url*, validating every redirect hop before requesting it.
+
+    Returns ``(status, body, content_type)`` for the final response, with
+    ``body`` only read for non-error responses, or ``None`` when a hop is
+    blocked by the URL safety policy or the redirect limit is exceeded.
+    """
+    import aiohttp
+    from urllib.parse import urljoin
+
+    from tools.url_safety import is_safe_url
+
+    current = url
+    for _ in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+        if not is_safe_url(current):
+            logger.warning("Mattermost: blocked unsafe URL (SSRF protection)")
+            return None
+        try:
+            async with session.get(
+                current,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        return resp.status, None, ""
+                    current = urljoin(str(resp.url), location)
+                    continue
+                if resp.status >= 400:
+                    return resp.status, None, ""
+                return resp.status, await resp.read(), resp.content_type or ""
+        except aiohttp.ClientConnectorError as exc:
+            if isinstance(getattr(exc, "os_error", None), _BlockedAddressError):
+                logger.warning("Mattermost: blocked unsafe address (SSRF protection)")
+                return None
+            raise
+    logger.warning("Mattermost: too many redirects downloading %s", url[:80])
+    return None
+
 
 def check_mattermost_requirements() -> bool:
     """Return True if the Mattermost adapter can be used."""
@@ -416,26 +498,30 @@ class MattermostAdapter(BasePlatformAdapter):
         ct = "application/octet-stream"
         fname = url.rsplit("/", 1)[-1].split("?")[0] or f"{kind}.png"
 
-        for attempt in range(3):
-            try:
-                async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                    if resp.status >= 500 or resp.status == 429:
-                        if attempt < 2:
-                            logger.debug("Mattermost download retry %d/2 for %s (status %d)",
-                                         attempt + 1, url[:80], resp.status)
-                            await asyncio.sleep(1.5 * (attempt + 1))
-                            continue
-                    if resp.status >= 400:
-                        return await self.send(chat_id, f"{caption or ''}\n{url}".strip(), reply_to)
-                    file_data = await resp.read()
-                    ct = resp.content_type or "application/octet-stream"
-                    break
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                if attempt < 2:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-                    continue
-                logger.warning("Mattermost: failed to download %s after %d attempts: %s", url, attempt + 1, exc)
-                return await self.send(chat_id, f"{caption or ''}\n{url}".strip(), reply_to)
+        async with _safe_download_session() as download_session:
+            for attempt in range(3):
+                try:
+                    fetched = await _fetch_untrusted_url(download_session, url)
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    logger.warning("Mattermost: failed to download %s after %d attempts: %s", url, attempt + 1, exc)
+                    return await self.send(chat_id, f"{caption or ''}\n{url}".strip(), reply_to)
+                if fetched is None:
+                    return await self.send(chat_id, f"{caption or ''}\n{url}".strip(), reply_to)
+                status, body, content_type = fetched
+                if status >= 500 or status == 429:
+                    if attempt < 2:
+                        logger.debug("Mattermost download retry %d/2 for %s (status %d)",
+                                     attempt + 1, url[:80], status)
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                if status >= 400 or body is None:
+                    return await self.send(chat_id, f"{caption or ''}\n{url}".strip(), reply_to)
+                file_data = body
+                ct = content_type or "application/octet-stream"
+                break
 
         if file_data is None:
             logger.warning("Mattermost: download returned no data for %s", url)
@@ -515,7 +601,6 @@ class MattermostAdapter(BasePlatformAdapter):
             return
 
         import mimetypes
-        import aiohttp
         from urllib.parse import unquote as _unquote
 
         CHUNK = 5  # Mattermost post file_ids cap
@@ -547,17 +632,19 @@ class MattermostAdapter(BasePlatformAdapter):
                             logger.warning("Mattermost: blocked unsafe image URL in batch")
                             continue
                         try:
-                            async with self._session.get(
-                                image_url, timeout=aiohttp.ClientTimeout(total=30)
-                            ) as resp:
-                                if resp.status >= 400:
-                                    logger.warning(
-                                        "Mattermost: failed to download image (HTTP %d): %s",
-                                        resp.status, image_url[:80],
-                                    )
-                                    continue
-                                file_data = await resp.read()
-                                ct = resp.content_type or "image/png"
+                            async with _safe_download_session() as download_session:
+                                fetched = await _fetch_untrusted_url(download_session, image_url)
+                            if fetched is None:
+                                continue
+                            status, body, content_type = fetched
+                            if status >= 400 or body is None:
+                                logger.warning(
+                                    "Mattermost: failed to download image (HTTP %d): %s",
+                                    status, image_url[:80],
+                                )
+                                continue
+                            file_data = body
+                            ct = content_type or "image/png"
                         except Exception as dl_err:
                             logger.warning("Mattermost: download failed for %s: %s", image_url[:80], dl_err)
                             continue

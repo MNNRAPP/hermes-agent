@@ -513,8 +513,12 @@ class TestMattermostFileUpload:
         mock_post_resp.__aenter__ = AsyncMock(return_value=mock_post_resp)
         mock_post_resp.__aexit__ = AsyncMock(return_value=False)
 
-        # Route calls: first GET (download), then POST (upload), then POST (create post)
-        self.adapter._session.get = MagicMock(return_value=mock_dl_resp)
+        # Downloads go through a dedicated SSRF-guarded session; uploads and
+        # posts go through the adapter's API session.
+        download_session = MagicMock()
+        download_session.get = MagicMock(return_value=mock_dl_resp)
+        download_session.__aenter__ = AsyncMock(return_value=download_session)
+        download_session.__aexit__ = AsyncMock(return_value=False)
         post_call_count = 0
         original_post_returns = [mock_upload_resp, mock_post_resp]
 
@@ -526,12 +530,17 @@ class TestMattermostFileUpload:
 
         self.adapter._session.post = MagicMock(side_effect=post_side_effect)
 
-        result = await self.adapter.send_image(
-            "channel_1", "https://img.example.com/cat.png", caption="A cat"
-        )
+        with patch(
+            "gateway.platforms.mattermost._safe_download_session",
+            return_value=download_session,
+        ):
+            result = await self.adapter.send_image(
+                "channel_1", "https://img.example.com/cat.png", caption="A cat"
+            )
 
         assert result.success is True
         assert result.message_id == "post_with_file"
+        assert download_session.get.call_args.kwargs["allow_redirects"] is False
 
 
 # ---------------------------------------------------------------------------
