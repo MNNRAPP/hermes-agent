@@ -13,15 +13,19 @@
 PORT="${1:-8080}"
 DIR="${2:-.}"
 
+cd "$DIR" || { echo "Error: cannot enter directory: $DIR"; exit 1; }
+
 echo "=== p5.js Dev Server ==="
-echo "Serving: $(cd "$DIR" && pwd)"
-echo "URL:     http://localhost:$PORT"
+echo "Serving: $(pwd)"
+echo "URL:     http://127.0.0.1:$PORT"
 echo "Press Ctrl+C to stop"
 echo ""
 
-cd "$DIR" && python3 -m http.server "$PORT" 2>/dev/null || {
+# Bind to loopback only: the served directory may contain .env files or
+# other project secrets that must not be reachable from the network.
+python3 -m http.server --bind 127.0.0.1 "$PORT" 2>/dev/null || {
   echo "Python3 not found. Trying Node.js..."
-  npx serve -l "$PORT" "$DIR" 2>/dev/null || {
+  npx serve -l "tcp://127.0.0.1:$PORT" . 2>/dev/null || {
     echo "Error: Need python3 or npx (Node.js) for local server"
     exit 1
   }
