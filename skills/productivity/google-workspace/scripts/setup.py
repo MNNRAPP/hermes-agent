@@ -60,6 +60,55 @@ REQUIRED_PACKAGES = ["google-api-python-client", "google-auth-oauthlib", "google
 # copy the code from the browser's URL bar (or the page body).
 REDIRECT_URI = "http://localhost:1"
 
+GOOGLE_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+# Exact URIs Google has written into downloaded client-secret files. The flow
+# always uses GOOGLE_AUTH_URI / GOOGLE_TOKEN_URI regardless of which was listed,
+# so the authorization code and client secret only ever go to Google.
+_ALLOWED_AUTH_URIS = frozenset({
+    GOOGLE_AUTH_URI,
+    "https://accounts.google.com/o/oauth2/v2/auth",
+})
+_ALLOWED_TOKEN_URIS = frozenset({
+    GOOGLE_TOKEN_URI,
+    "https://accounts.google.com/o/oauth2/token",
+    "https://www.googleapis.com/oauth2/v4/token",
+})
+
+
+def _pin_client_config(data) -> tuple[dict | None, str | None]:
+    """Return ``(config, None)`` pinned to Google's endpoints, or ``(None, error)``."""
+    if not isinstance(data, dict) or ("installed" not in data and "web" not in data):
+        return None, "Not a Google OAuth client secret file (missing 'installed' or 'web' key)."
+    client_type = "web" if "web" in data else "installed"
+    section = data[client_type]
+    if not isinstance(section, dict):
+        return None, "Not a Google OAuth client secret file (malformed client section)."
+    if section.get("auth_uri", GOOGLE_AUTH_URI) not in _ALLOWED_AUTH_URIS:
+        return None, "Client secret file's auth_uri is not Google's OAuth endpoint."
+    if section.get("token_uri", GOOGLE_TOKEN_URI) not in _ALLOWED_TOKEN_URIS:
+        return None, "Client secret file's token_uri is not Google's OAuth endpoint."
+    pinned = dict(section, auth_uri=GOOGLE_AUTH_URI, token_uri=GOOGLE_TOKEN_URI)
+    return {client_type: pinned}, None
+
+
+def _load_client_config() -> dict:
+    """Read the stored client secret once and return it pinned to Google's endpoints."""
+    try:
+        data = json.loads(CLIENT_SECRET_PATH.read_text())
+    except FileNotFoundError:
+        print("ERROR: No client secret stored. Run --client-secret first.")
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(f"ERROR: Could not read stored client secret: {e}")
+        sys.exit(1)
+    config, error = _pin_client_config(data)
+    if error:
+        print(f"ERROR: {error}")
+        print("Re-run --client-secret with the file downloaded from https://console.cloud.google.com/apis/credentials")
+        sys.exit(1)
+    return config
+
 
 def _normalize_authorized_user_payload(payload: dict) -> dict:
     normalized = dict(payload)
@@ -239,12 +288,13 @@ def store_client_secret(path: str):
         print("ERROR: File is not valid JSON.")
         sys.exit(1)
 
-    if "installed" not in data and "web" not in data:
-        print("ERROR: Not a Google OAuth client secret file (missing 'installed' key).")
+    config, error = _pin_client_config(data)
+    if error:
+        print(f"ERROR: {error}")
         print("Download the correct file from: https://console.cloud.google.com/apis/credentials")
         sys.exit(1)
 
-    CLIENT_SECRET_PATH.write_text(json.dumps(data, indent=2))
+    CLIENT_SECRET_PATH.write_text(json.dumps(config, indent=2))
     print(f"OK: Client secret saved to {CLIENT_SECRET_PATH}")
 
 
@@ -302,15 +352,13 @@ def _extract_code_and_state(code_or_url: str) -> tuple[str, str | None]:
 
 def get_auth_url():
     """Print the OAuth authorization URL. User visits this in a browser."""
-    if not CLIENT_SECRET_PATH.exists():
-        print("ERROR: No client secret stored. Run --client-secret first.")
-        sys.exit(1)
+    client_config = _load_client_config()
 
     _ensure_deps()
     from google_auth_oauthlib.flow import Flow
 
-    flow = Flow.from_client_secrets_file(
-        str(CLIENT_SECRET_PATH),
+    flow = Flow.from_client_config(
+        client_config,
         scopes=SCOPES,
         redirect_uri=REDIRECT_URI,
         autogenerate_code_verifier=True,
@@ -326,10 +374,7 @@ def get_auth_url():
 
 def exchange_auth_code(code: str):
     """Exchange the authorization code for a token and save it."""
-    if not CLIENT_SECRET_PATH.exists():
-        print("ERROR: No client secret stored. Run --client-secret first.")
-        sys.exit(1)
-
+    client_config = _load_client_config()
     pending_auth = _load_pending_auth()
     raw_callback = code
     code, returned_state = _extract_code_and_state(code)
@@ -349,8 +394,8 @@ def exchange_auth_code(code: str):
         if scope_val:
             granted_scopes = scope_val.split()
 
-    flow = Flow.from_client_secrets_file(
-        str(CLIENT_SECRET_PATH),
+    flow = Flow.from_client_config(
+        client_config,
         scopes=granted_scopes,
         redirect_uri=pending_auth.get("redirect_uri", REDIRECT_URI),
         state=pending_auth["state"],
