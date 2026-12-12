@@ -331,14 +331,29 @@ EMBEDDING_REGEX = re.compile(
 CLOUD_DOMAIN_SUFFIXES = (".comfy.org",)
 CLOUD_DOMAIN_EXACT = {"cloud.comfy.org"}
 
+_DNS_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
+
+def is_cloud_hostname(hostname: str | None) -> bool:
+    """True if a bare hostname (no scheme, userinfo, or port) is a Comfy Cloud host.
+
+    Anything that is not a plain DNS name (``@``, ``\\``, ``:``, non-ASCII, ...)
+    is rejected so the answer cannot disagree with the host a client connects to.
+    """
+    if not hostname:
+        return False
+    hostname = hostname.lower()
+    if not _DNS_HOSTNAME_RE.match(hostname):
+        return False
+    if hostname in CLOUD_DOMAIN_EXACT:
+        return True
+    return any(hostname.endswith(s) for s in CLOUD_DOMAIN_SUFFIXES)
+
 
 def is_cloud_host(host: str) -> bool:
     """True if the host points at Comfy Cloud (or staging/preview subdomain)."""
     parsed = urlparse(host if "://" in host else f"http://{host}")
-    hostname = (parsed.hostname or "").lower()
-    if hostname in CLOUD_DOMAIN_EXACT:
-        return True
-    return any(hostname.endswith(s) for s in CLOUD_DOMAIN_SUFFIXES)
+    return is_cloud_hostname(parsed.hostname)
 
 
 def build_cloud_aware_url(base: str, path: str, *, force_cloud: bool | None = None) -> str:
@@ -444,6 +459,8 @@ def http_request(
         with exponential backoff + jitter.
       - For cross-host redirects, drops Authorization-style headers (so signed
         URLs don't leak the API key to S3/CloudFront).
+      - Sends `X-API-Key` only when the host the transport connects to is a
+        Comfy Cloud host; it is dropped for local and every other server.
       - When `stream=True` and `sink` is a Path, streams the response body to
         disk in 64 KiB chunks instead of buffering.
 
@@ -520,6 +537,43 @@ if HAS_REQUESTS:
                 pass
 
 
+def _requests_connect_hosts(prepared_url: str) -> list[str | None]:
+    """Hostnames `requests` may open a connection to for a prepared URL.
+
+    requests >= 2.32 keys its pool on ``urlparse(url).hostname``; older
+    releases use urllib3's ``parse_url``. Both must be allowlisted.
+    """
+    hosts: list[str | None] = [urlparse(prepared_url).hostname]
+    try:
+        from urllib3.util import parse_url  # type: ignore[import-not-found]
+        hosts.append(parse_url(prepared_url).host)
+    except Exception:
+        hosts.append(None)
+    return hosts
+
+
+def _stdlib_connect_host(req: Any) -> str | None:
+    """Hostname `http.client` will connect to for a urllib Request."""
+    import http.client
+    try:
+        return http.client.HTTPConnection(req.host).host
+    except Exception:
+        return None
+
+
+def _scope_cloud_api_key(headers: Any, connect_hosts: list[str | None]) -> None:
+    """Drop the cloud API key unless every connect host is a Comfy Cloud host.
+
+    `headers` must be the header mapping of the request that is about to be
+    sent, and `connect_hosts` must come from that same request object.
+    """
+    if connect_hosts and all(is_cloud_hostname(h) for h in connect_hosts):
+        return
+    for key in list(headers.keys()):
+        if key.lower() == "x-api-key":
+            del headers[key]
+
+
 def _http_once(
     *, method: str, url: str, headers: dict[str, str],
     json_body: Any, data: bytes | None, files: dict | None, form: dict | None,
@@ -539,13 +593,20 @@ def _http_once(
         elif files is not None or form is not None:
             kwargs["files"] = files
             kwargs["data"] = form
-        if stream:
-            kwargs["stream"] = True
+        send_kwargs: dict[str, Any] = {
+            "timeout": kwargs.pop("timeout"),
+            "allow_redirects": kwargs.pop("allow_redirects"),
+        }
 
         # Use the subclass that strips sensitive headers cross-host
         with _StripSensitiveOnRedirectSession() as s:
             try:
-                r = s.request(**kwargs)
+                prepped = s.prepare_request(requests.Request(**kwargs))
+                _scope_cloud_api_key(prepped.headers, _requests_connect_hosts(prepped.url))
+                send_kwargs.update(
+                    s.merge_environment_settings(prepped.url, {}, stream or None, None, None)
+                )
+                r = s.send(prepped, **send_kwargs)
                 if stream and sink is not None:
                     sink.parent.mkdir(parents=True, exist_ok=True)
                     with sink.open("wb") as f:
@@ -575,6 +636,7 @@ def _http_once(
     else:
         body_bytes = data
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    _scope_cloud_api_key(req.headers, [_stdlib_connect_host(req)])
 
     # urllib follows redirects by default. We need to:
     # 1) intercept cross-host redirects and drop X-API-Key
