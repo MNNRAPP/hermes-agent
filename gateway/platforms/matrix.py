@@ -1112,7 +1112,8 @@ class MatrixAdapter(BasePlatformAdapter):
                         )
             except ImportError:
                 import httpx
-                _httpx_kw: dict = {}
+                from tools.url_safety import ssrf_redirect_guard
+                _httpx_kw: dict = {"event_hooks": {"response": [ssrf_redirect_guard]}}
                 if self._proxy_url:
                     _httpx_kw["proxy"] = self._proxy_url
                 async with httpx.AsyncClient(**_httpx_kw) as http:

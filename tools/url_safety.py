@@ -27,6 +27,7 @@ import ipaddress
 import logging
 import os
 import socket
+from typing import Optional
 from urllib.parse import urlparse
 
 from utils import is_truthy_value
@@ -325,3 +326,42 @@ def is_safe_url(url: str) -> bool:
         # become SSRF bypass vectors
         logger.warning("Blocked request — URL safety check error for %s: %s", url, exc)
         return False
+
+
+def redirect_target_url(response) -> Optional[str]:
+    """Return the URL an httpx client will request next for a redirect response.
+
+    With ``follow_redirects=True``, httpx runs response event hooks before it
+    builds the redirect request, so ``response.next_request`` is still None
+    when the hook sees the 3xx. Resolve the ``Location`` header the same way
+    httpx does so the hook validates the exact URL that would be fetched.
+    Returns None when the response is not a redirect.
+    """
+    next_request = getattr(response, "next_request", None)
+    if next_request is not None:
+        return str(next_request.url)
+    if not response.is_redirect:
+        return None
+
+    import httpx
+
+    request_url = response.request.url
+    url = httpx.URL(response.headers["Location"])
+    if url.scheme and not url.host:
+        url = url.copy_with(host=request_url.host)
+    if url.is_relative_url:
+        url = request_url.join(url)
+    return str(url)
+
+
+async def ssrf_redirect_guard(response) -> None:
+    """httpx response hook that refuses redirects to unsafe URLs.
+
+    Raising here aborts the client before the redirect target is contacted.
+    """
+    try:
+        target = redirect_target_url(response)
+    except Exception as exc:
+        raise ValueError(f"Blocked redirect with unparseable Location: {exc}") from None
+    if target is not None and not is_safe_url(target):
+        raise ValueError(f"Blocked redirect to private/internal address: {target[:80]}")
